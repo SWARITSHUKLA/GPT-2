@@ -254,7 +254,15 @@ if device == 'cuda':
 elif device == 'mps':
     torch.mps.manual_seed(42)
 
-train_loader = DataLoaderLite(B = 4,T = 1024)
+total_batch_size = 524288 # Roughly 0.5 mil
+B = 16
+T = 1024
+assert total_batch_size % (B*T) == 0
+grad_accum_steps = total_batch_size / (B*T)
+print(f'total desired batch size: {total_batch_size}')
+print(f'=> calculated gradient accumulation steps: {grad_accum_steps}')
+train_loader = DataLoaderLite(B = B,T = T)
+#The batch size of gpt-2 original 124m model was 0.5e6 tokens but we cant fit those many batch sizes in our gpu so we will use Gradient accumulation 
 #torch.set_float32_matmul_precision('high') #tf32 is nvidiaa exclusive aand dosent work on apple silicon
 
 model = GPT(GPTConfig(vocab_size = 50304))
@@ -281,14 +289,18 @@ def get_lr(it):
 #optimizer = torch.optim.AdamW(model.parameters(), lr = 3e-4, betas = (0.9,0.95), eps = 1e-8)
 optimizer = model.configure_optimizers(weight_decay = 0.1, learning_rate = 6e-4, device = device)
 scaler_dtype = torch.bfloat16 
+
 for step in range(max_steps):
     t0 = time.time()
-    x,y = train_loader.next_batch()
-    x,y = x.to(device), y.to(device)
     optimizer.zero_grad()
-    with torch.autocast(device_type="mps", dtype=scaler_dtype):
-        logits, loss = model(x, y)
-    loss.backward()
+    
+    for micro_step in range(grad_accum_steps):
+        x,y = train_loader.next_batch()
+        x,y = x.to(device), y.to(device)
+        with torch.autocast(device_type="mps", dtype=scaler_dtype):
+            logits, loss = model(x, y)
+        loss = loss/grad_accum_steps
+        loss.backward()
     norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
     lr = get_lr(step)
     for param_group in optimizer.param_groups:
