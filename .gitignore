@@ -8,4 +8,6 @@ edu_fineweb*/
 *.bin
 checkpoints/
 hf_export/
+hf_export_onnx/
 *.safetensors
+*.onnx

@@ -2,7 +2,8 @@
 
 From-scratch PyTorch implementation and Chinchilla-optimal pre-training of **GPT-2 (124M)** trained on **2.50 billion tokens** from `HuggingFaceFW/fineweb-edu` (`sample-10BT`) using a single **NVIDIA H200 NVL** GPU in **99.0 minutes**, reaching a final validation loss of **`3.2881`** (beating the `3.29` GPT-2 124M FineWeb-Edu benchmark).
 
-**Hugging Face Weights:** [`SWARITSHUKLA/gpt2-124m-fineweb-edu`](https://huggingface.co/SWARITSHUKLA/gpt2-124m-fineweb-edu) (`model.safetensors`, `transformers` compatible)
+**Hugging Face Weights:** [`SWARITSHUKLA/gpt2-124m-fineweb-edu`](https://huggingface.co/SWARITSHUKLA/gpt2-124m-fineweb-edu) (`model.safetensors` + 8-bit `onnx/model_quantized.onnx`)  
+**Live Browser Demo:** [swaritshukla.me/gpt2](https://swaritshukla.me/gpt2) · [Hugging Face Static Space](https://huggingface.co/spaces/SWARITSHUKLA/gpt2-124m-fineweb-edu-demo)
 
 ---
 

@@ -1,7 +1,7 @@
 ---
 title: GPT-2 124M FineWeb-Edu
 emoji: 🚀
-colorFrom: orange
+colorFrom: yellow
 colorTo: gray
 sdk: gradio
 sdk_version: 6.33.0
