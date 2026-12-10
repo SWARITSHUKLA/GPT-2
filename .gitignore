@@ -1,3 +1,9 @@
 .DS_Store
+__pycache__/
 venv/
 .venv/
+edu_fineweb*/
+.tmp_fineweb_parquet/
+*.npy
+*.bin
+checkpoints/

@@ -1,8 +1,17 @@
+import argparse
+from contextlib import nullcontext
+import csv
 from dataclasses import dataclass
+import inspect
+import math
+import os
+import subprocess
+import time
+import numpy as np
+import tiktoken
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
-import math
 
 class CausalSelfAtenttion(nn.Module):
     
@@ -207,148 +216,297 @@ class GPT(nn.Module):
 
         return optimizer
 
-import tiktoken
-class DataLoaderLite():
-    def __init__(self, B, T):
+def load_tokens(filename):
+    npt = np.load(filename)
+    return npt.astype(np.uint16, copy=False)
+
+
+class DataLoaderLite:
+    def __init__(self, B, T, data_root="edu_fineweb2.5B", split="train"):
         self.B = B
         self.T = T
+        assert split in {"train", "val"}
 
-        enc = tiktoken.get_encoding('gpt2')
-        with open('A Clash of Kings.txt', 'r', encoding = 'utf-8') as f:
-            text1 = f.read()
-        with open('a game of thrones.txt', 'r', encoding = 'utf-8') as g:
-            text2 = g.read()
-        data = text1+text2
-        tokens = enc.encode(data)
-        self.tokens = torch.tensor(tokens)
-        print(f"loaded{len(self.tokens)} tokens")
-        print(f"1 epoch = {len(self.tokens)//(B*T)} batches")
-        #state
+        if not os.path.isdir(data_root):
+            raise FileNotFoundError(
+                f"Data directory '{data_root}' not found. Run 'python prepare_fineweb.py' first."
+            )
+
+        shards = [s for s in os.listdir(data_root) if split in s and s.endswith(".npy")]
+        shards = sorted(shards)
+        shards = [os.path.join(data_root, s) for s in shards]
+        assert len(shards) > 0, f"no {split} shards found in {data_root}"
+        self.shards = shards
+        print(f"found {len(shards)} shards for split {split}")
+        self.reset()
+
+    def reset(self):
+        if getattr(self, "current_shard", None) != 0 or getattr(self, "tokens", None) is None:
+            self.current_shard = 0
+            self.tokens = load_tokens(self.shards[self.current_shard])
         self.current_position = 0
 
     def next_batch(self):
-        B,T = self.B, self.T
-        buf = self.tokens[self.current_position : self.current_position + (B*T)+1]
-        x = (buf[:-1]).view(B,T)
-        y = (buf[1:]).view(B,T)
-        self.current_position += B*T
-        if self.current_position + (B*T +1) > len(self.tokens):
+        B, T = self.B, self.T
+        buf_np = self.tokens[self.current_position : self.current_position + B * T + 1]
+        buf = torch.from_numpy(buf_np.astype(np.int64))
+        x = buf[:-1].view(B, T)
+        y = buf[1:].view(B, T)
+        self.current_position += B * T
+        if self.current_position + (B * T + 1) > len(self.tokens):
+            self.current_shard = (self.current_shard + 1) % len(self.shards)
+            self.tokens = load_tokens(self.shards[self.current_shard])
             self.current_position = 0
-        return x,y
+        return x, y
 
 
-import time
+def main():
+    parser = argparse.ArgumentParser(description="Pre-train GPT-2 (124M) on FineWeb-Edu shards")
+    parser.add_argument("--data-dir", type=str, default="edu_fineweb2.5B")
+    parser.add_argument("--out-dir", type=str, default="checkpoints")
+    parser.add_argument("--total-batch-size", type=int, default=524288)
+    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--seq-len", type=int, default=1024)
+    parser.add_argument("--max-steps", type=int, default=4768, help="~2.5B tokens at 524,288 tokens/step")
+    parser.add_argument("--warmup-steps", type=int, default=150)
+    parser.add_argument("--eval-interval", type=int, default=1, help="Run validation every N steps (default: every step)")
+    parser.add_argument("--eval-steps", type=int, default=2, help="Validation micro-batches per eval (2 at B=64 keeps overhead ~8%%)")
+    parser.add_argument("--save-interval", type=int, default=0, help="Optional step-based checkpoint interval (0 = disabled)")
+    parser.add_argument("--save-every-minutes", type=float, default=15.0, help="Save weights every N minutes (default: 15)")
+    parser.add_argument("--no-compile", action="store_true", help="Disable torch.compile on CUDA")
+    args = parser.parse_args()
 
-device = 'cpu'
-if torch.cuda.is_available():
-    device = 'cuda'
+    device = "cpu"
+    if torch.cuda.is_available():
+        device = "cuda"
+    elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        device = "mps"
+    print(f"using device: {device}")
 
-elif hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
-    device = 'mps'
+    torch.manual_seed(42)
+    if device == "cuda":
+        torch.cuda.manual_seed(42)
+    elif device == "mps":
+        torch.mps.manual_seed(42)
 
-print(device)
+    total_batch_size = args.total_batch_size
+    B = args.batch_size
+    T = args.seq_len
+    assert total_batch_size % (B * T) == 0, "total_batch_size must be divisible by B * T"
+    grad_accum_steps = total_batch_size // (B * T)
+    print(f"total desired batch size: {total_batch_size}")
+    print(f"=> calculated gradient accumulation steps: {grad_accum_steps}")
 
-torch.manual_seed(42)
-if device == 'cuda':
-    torch.cuda.manual_seed(42)
-elif device == 'mps':
-    torch.mps.manual_seed(42)
+    train_loader = DataLoaderLite(B=B, T=T, data_root=args.data_dir, split="train")
+    val_loader = DataLoaderLite(B=B, T=T, data_root=args.data_dir, split="val")
 
-total_batch_size = 524288 # Roughly 0.5 mil
-B = 16
-T = 1024
-assert total_batch_size % (B*T) == 0
-grad_accum_steps = total_batch_size / (B*T)
-print(f'total desired batch size: {total_batch_size}')
-print(f'=> calculated gradient accumulation steps: {grad_accum_steps}')
-train_loader = DataLoaderLite(B = B,T = T)
-#The batch size of gpt-2 original 124m model was 0.5e6 tokens but we cant fit those many batch sizes in our gpu so we will use Gradient accumulation 
-#torch.set_float32_matmul_precision('high') #tf32 is nvidiaa exclusive aand dosent work on apple silicon
+    if device == "cuda":
+        torch.set_float32_matmul_precision("high")
 
-model = GPT(GPTConfig(vocab_size = 50304))
-model.to(device)
-# model = torch.compile(model) #torch.compile is only avialible for NVIDIA gpus and not mps so we cant use it as of now
-#logits, loss = model(x,y)
+    raw_model = GPT(GPTConfig(vocab_size=50304))
+    raw_model.to(device)
+    use_compile = (device == "cuda") and not args.no_compile
+    model = torch.compile(raw_model) if use_compile else raw_model
 
-max_lr = 6e-4
-min_lr = max_lr * 0.1
-warmup_steps = 10
-max_steps = 50 
+    if device == "cuda":
+        autocast_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        autocast_ctx = torch.autocast(device_type="cuda", dtype=autocast_dtype)
+    elif device == "mps":
+        autocast_dtype = torch.bfloat16
+        autocast_ctx = torch.autocast(device_type="mps", dtype=autocast_dtype)
+    else:
+        autocast_dtype = torch.float32
+        autocast_ctx = nullcontext()
+    print(f"autocast dtype: {autocast_dtype} | torch.compile: {use_compile}")
 
-def get_lr(it):
-    if it < warmup_steps:
-        return max_lr *(it+1)/warmup_steps
-    
-    if it > max_steps:
-        return min_lr
+    def sync_device():
+        if device == "cuda":
+            torch.cuda.synchronize()
+        elif device == "mps":
+            torch.mps.synchronize()
 
-    decay_ratio = (it-  warmup_steps) / (max_steps - warmup_steps)
-    assert 0 <= decay_ratio <= 1
-    coeff = 0.5 * (1.0 + math.cos(math.pi*decay_ratio))
-    return min_lr + coeff * (max_lr - min_lr)
-#optimizer = torch.optim.AdamW(model.parameters(), lr = 3e-4, betas = (0.9,0.95), eps = 1e-8)
-optimizer = model.configure_optimizers(weight_decay = 0.1, learning_rate = 6e-4, device = device)
-scaler_dtype = torch.bfloat16 
+    max_lr = 6e-4
+    min_lr = max_lr * 0.1
+    warmup_steps = args.warmup_steps
+    max_steps = args.max_steps
 
-for step in range(max_steps):
-    t0 = time.time()
-    optimizer.zero_grad()
-    
-    for micro_step in range(grad_accum_steps):
-        x,y = train_loader.next_batch()
-        x,y = x.to(device), y.to(device)
-        with torch.autocast(device_type="mps", dtype=scaler_dtype):
-            logits, loss = model(x, y)
-        loss = loss/grad_accum_steps
-        loss.backward()
-    norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-    lr = get_lr(step)
-    for param_group in optimizer.param_groups:
-        param_group['lr'] = lr
-    optimizer.step()
-    torch.mps.synchronize()
-    t1 = time.time()
-    dt = (t1-t0) * 1000 # in milliseconds
-    tok_per_sec = (train_loader.B * train_loader.T)/ (t1-t0)
-    print(f'step {step}, loss: {loss.item()}, lr: {lr:.4e} norm: {norm:.2f} dt: {dt:.2f}ms, tok/sec: {tok_per_sec:.2f}')
+    def get_lr(it):
+        if it < warmup_steps:
+            return max_lr * (it + 1) / warmup_steps
+        if it >= max_steps:
+            return min_lr
+        decay_ratio = (it - warmup_steps) / (max_steps - warmup_steps)
+        assert 0 <= decay_ratio <= 1
+        coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))
+        return min_lr + coeff * (max_lr - min_lr)
 
-import sys; sys.exit(0)
+    optimizer = raw_model.configure_optimizers(weight_decay=0.1, learning_rate=max_lr, device=device)
+    os.makedirs(args.out_dir, exist_ok=True)
 
-num_return_sequences = 5
-max_length = 30
-model.eval()
-#prefix tokens
-import tiktoken 
-enc = tiktoken.get_encoding('gpt2')
-tokens = enc.encode("im a language model")
-tokens = torch.tensor(tokens, dtype = torch.long)
-tokens = tokens.unsqueeze(0).repeat(num_return_sequences, 1)
+    gpu_name = torch.cuda.get_device_name(0) if device == "cuda" else device
+    proof_path = os.path.join(args.out_dir, "gpu_proof.txt")
+    with open(proof_path, "w", encoding="utf-8") as pf:
+        pf.write(f"timestamp_utc: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n")
+        pf.write(f"device: {device}\n")
+        pf.write(f"gpu_name: {gpu_name}\n")
+        pf.write(f"torch_version: {torch.__version__}\n")
+        pf.write(f"cuda_version: {torch.version.cuda}\n")
+        pf.write(f"autocast_dtype: {autocast_dtype}\n")
+        pf.write(f"batch_size: {B}, seq_len: {T}, grad_accum_steps: {grad_accum_steps}, total_batch_size: {total_batch_size}\n")
+        if device == "cuda":
+            props = torch.cuda.get_device_properties(0)
+            pf.write(f"device_properties: {props}\n\n")
+            try:
+                pf.write(subprocess.check_output(["nvidia-smi"], text=True))
+            except Exception as e:
+                pf.write(f"nvidia-smi error: {e}\n")
+    print(f"wrote GPU proof to {proof_path}")
 
-x = tokens.to(device)
+    metrics_path = os.path.join(args.out_dir, "metrics.csv")
+    metrics_file = open(metrics_path, "w", newline="", encoding="utf-8")
+    metrics_writer = csv.writer(metrics_file)
+    metrics_writer.writerow(
+        ["step", "tokens_seen", "elapsed_sec", "train_loss", "val_loss", "lr", "grad_norm", "dt_ms", "tok_per_sec"]
+    )
+    metrics_file.flush()
 
-#generation loop 
-torch.manual_seed(42)
-if device == 'cuda':
-    torch.cuda.manual_seed(42)
-elif device == 'mps':
-    torch.mps.manual_seed(42)
+    def atomic_save(payload, dest_path):
+        tmp_path = dest_path + ".tmp"
+        torch.save(payload, tmp_path)
+        os.replace(tmp_path, dest_path)
 
-while x.size(1) < max_length:
+    train_start_time = time.time()
+    last_save_time = train_start_time
+    last_val_loss = None
 
-    with torch.no_grad():
-        logits = model(x)
+    for step in range(max_steps):
+        t0 = time.time()
+        last_step = (step == max_steps - 1)
 
-        logits = logits[:, -1, :]
-        probs = F.softmax(logits, dim = -1)
+        if args.eval_interval > 0 and (step % args.eval_interval == 0 or last_step):
+            model.eval()
+            val_loader.reset()
+            with torch.no_grad():
+                val_loss_accum = 0.0
+                for _ in range(args.eval_steps):
+                    x, y = val_loader.next_batch()
+                    x, y = x.to(device), y.to(device)
+                    with autocast_ctx:
+                        _, loss = model(x, y)
+                    val_loss_accum += (loss / args.eval_steps).item()
+            last_val_loss = val_loss_accum
 
-        topk_probs, topk_indicies = torch.topk(probs, 50 , dim = -1)
-        ix = torch.multinomial(topk_probs, 1)
+        model.train()
+        optimizer.zero_grad()
+        loss_accum = 0.0
+        for micro_step in range(grad_accum_steps):
+            x, y = train_loader.next_batch()
+            x, y = x.to(device), y.to(device)
+            with autocast_ctx:
+                logits, loss = model(x, y)
+            loss = loss / grad_accum_steps
+            loss_accum += loss.detach().item()
+            loss.backward()
 
-        xcol = torch.gather(topk_indicies, -1, ix)
+        norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        lr = get_lr(step)
+        for param_group in optimizer.param_groups:
+            param_group["lr"] = lr
+        optimizer.step()
+        sync_device()
 
-        x = torch.cat((x, xcol), dim = 1)
+        t1 = time.time()
+        dt = t1 - t0
+        tokens_processed = B * T * grad_accum_steps
+        tok_per_sec = tokens_processed / dt
+        tokens_seen = (step + 1) * tokens_processed
+        elapsed_sec = t1 - train_start_time
+        val_str = f"{last_val_loss:.4f}" if last_val_loss is not None else "n/a"
+        print(
+            f"step {step:5d} | train_loss: {loss_accum:.6f} | val_loss: {val_str} | lr: {lr:.4e} | "
+            f"norm: {norm:.4f} | dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:.2f}"
+        )
+        metrics_writer.writerow(
+            [
+                step,
+                tokens_seen,
+                f"{elapsed_sec:.2f}",
+                f"{loss_accum:.6f}",
+                f"{last_val_loss:.6f}" if last_val_loss is not None else "",
+                f"{lr:.6e}",
+                f"{float(norm):.6f}",
+                f"{dt * 1000:.2f}",
+                f"{tok_per_sec:.2f}",
+            ]
+        )
+        metrics_file.flush()
 
-for i in range(num_return_sequences):
-    tokens = x[i, :max_length].tolist()
-    decoded = enc.decode(tokens)
-    print(f"> {decoded}")
+        due_time_save = (
+            args.save_every_minutes > 0
+            and (t1 - last_save_time) >= args.save_every_minutes * 60.0
+            and not last_step
+        )
+        due_step_save = (
+            args.save_interval > 0 and step > 0 and step % args.save_interval == 0 and not last_step
+        )
+        if due_time_save or due_step_save:
+            payload = {
+                "model": raw_model.state_dict(),
+                "config": raw_model.config,
+                "step": step,
+                "tokens_seen": tokens_seen,
+                "lr": lr,
+                "train_loss": loss_accum,
+                "val_loss": last_val_loss,
+                "gpu_name": gpu_name,
+            }
+            ckpt_path = os.path.join(args.out_dir, f"model_{step:05d}.pt")
+            atomic_save(payload, ckpt_path)
+            last_save_time = t1
+            print(f"saved periodic checkpoint to {ckpt_path}")
+
+    metrics_file.close()
+
+    final_weights_path = os.path.join(args.out_dir, "gpt2_124m_weights.pt")
+    final_payload = {
+        "model": raw_model.state_dict(),
+        "config": raw_model.config,
+        "step": max_steps - 1,
+        "tokens_seen": max_steps * B * T * grad_accum_steps,
+        "lr": lr,
+        "train_loss": loss_accum,
+        "val_loss": last_val_loss,
+        "gpu_name": gpu_name,
+    }
+    atomic_save(final_payload, final_weights_path)
+    print(f"saved final model weights to {final_weights_path}")
+
+    # Sample generation using uncompiled raw_model to avoid recompilation per token length
+    num_return_sequences = 5
+    max_length = 30
+    raw_model.eval()
+    enc = tiktoken.get_encoding("gpt2")
+    tokens = enc.encode("Hello, I'm a language model,")
+    tokens = torch.tensor(tokens, dtype=torch.long).unsqueeze(0).repeat(num_return_sequences, 1)
+    xgen = tokens.to(device)
+
+    sample_rng = torch.Generator(device=device)
+    sample_rng.manual_seed(42)
+    while xgen.size(1) < max_length:
+        with torch.no_grad():
+            with autocast_ctx:
+                logits, _ = raw_model(xgen)
+            logits = logits[:, -1, :].float()
+            probs = F.softmax(logits, dim=-1)
+            topk_probs, topk_indices = torch.topk(probs, 50, dim=-1)
+            ix = torch.multinomial(topk_probs, 1, generator=sample_rng)
+            xcol = torch.gather(topk_indices, -1, ix)
+            xgen = torch.cat((xgen, xcol), dim=1)
+
+    for i in range(num_return_sequences):
+        decoded = enc.decode(xgen[i, :max_length].tolist())
+        print(f"> {decoded}")
+
+
+if __name__ == "__main__":
+    main()

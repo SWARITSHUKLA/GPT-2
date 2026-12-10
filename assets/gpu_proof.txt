@@ -1,0 +1,29 @@
+timestamp_utc: 2026-12-10T07:56:20Z
+device: cuda
+gpu_name: NVIDIA H200 NVL
+torch_version: 2.11.0+cu128
+cuda_version: 12.8
+autocast_dtype: torch.bfloat16
+batch_size: 64, seq_len: 1024, grad_accum_steps: 8, total_batch_size: 524288
+device_properties: _CudaDeviceProperties(name='NVIDIA H200 NVL', major=9, minor=0, total_memory=143155MB, multi_processor_count=132, uuid=35760e52-f9cd-56a0-cabe-83f61746e228, pci_bus_id=6, pci_device_id=0, pci_domain_id=0, L2_cache_size=60MB)
+
+Thu Dec 10 07:56:20 2026       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 580.173.02             Driver Version: 580.173.02     CUDA Version: 13.0     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA H200 NVL                On  |   00000000:06:00.0 Off |                    0 |
+| N/A   31C    P0             95W /  600W |    1077MiB / 143771MiB |      0%      Default |
+|                                         |                        |             Disabled |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|  No running processes found                                                             |
++-----------------------------------------------------------------------------------------+
