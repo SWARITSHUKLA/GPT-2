@@ -2,6 +2,8 @@
 
 From-scratch PyTorch implementation and Chinchilla-optimal pre-training of **GPT-2 (124M)** trained on **2.50 billion tokens** from `HuggingFaceFW/fineweb-edu` (`sample-10BT`) using a single **NVIDIA H200 NVL** GPU in **99.0 minutes**, reaching a final validation loss of **`3.2881`** (beating the `3.29` GPT-2 124M FineWeb-Edu benchmark).
 
+**Hugging Face Weights:** [`SWARITSHUKLA/gpt2-124m-fineweb-edu`](https://huggingface.co/SWARITSHUKLA/gpt2-124m-fineweb-edu) (`model.safetensors`, `transformers` compatible)
+
 ---
 
 ## Key Results Summary
@@ -108,6 +110,9 @@ Both models share the exact same 12-layer Transformer decoder architecture (`n_l
 .
 ├── train_gpt.py           # GPT-2 124M architecture, FineWeb shard loader, CUDA/MPS training loop & sampling
 ├── prepare_fineweb.py     # Downloads & tokenizes 2.5B train + 100M val FineWeb-Edu uint16 .npy shards
+├── export_hf.py           # Converts checkpoint to Hugging Face GPT2LMHeadModel (model.safetensors)
+├── deploy_hf.py           # Uploads HF model repo and Gradio Space
+├── hf_space/              # Gradio demo app (app.py, requirements.txt, README.md)
 ├── assets/
 │   ├── loss_curve.png                 # Full & zoomed train/val loss curve across 4,768 steps
 │   ├── h200_terminal_gpu_proof.png    # Captured GPU proof & live nvidia-smi at 99% util / 593W
@@ -137,7 +142,15 @@ python train_gpt.py --batch-size 64 --eval-interval 1 --eval-steps 2 --save-ever
 python train_gpt.py
 ```
 
-### 3. Run Inference from Saved Weights
+### 3. Run Inference from Hugging Face Hub or Local Weights
+```python
+from transformers import pipeline
+
+generator = pipeline("text-generation", model="SWARITSHUKLA/gpt2-124m-fineweb-edu")
+print(generator("the sky is", max_new_tokens=60, do_sample=True, top_k=50))
+```
+
+Or load directly from the raw PyTorch checkpoint (`checkpoints/gpt2_124m_weights.pt`):
 ```python
 import torch
 import torch.nn.functional as F

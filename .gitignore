@@ -7,3 +7,5 @@ edu_fineweb*/
 *.npy
 *.bin
 checkpoints/
+hf_export/
+*.safetensors
